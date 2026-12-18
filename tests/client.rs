@@ -85,6 +85,22 @@ async fn distinct_origins_are_metered_independently() -> TestResult {
 }
 
 #[test(harness)]
+async fn clones_share_one_budget_across_clients() -> TestResult {
+    let throttle = paced(1);
+    let first = ok_client(throttle.clone());
+    let second = ok_client(throttle);
+    let start = Instant::now();
+    // Two clients, one budget: the second client's request paces behind the first's.
+    let _ = first.get("http://example.com/").await?;
+    let _ = second.get("http://example.com/").await?;
+    assert!(
+        start.elapsed() >= UNIT,
+        "cloned throttles should share a budget"
+    );
+    Ok(())
+}
+
+#[test(harness)]
 async fn scope_can_group_hosts_into_one_budget() -> TestResult {
     let client = ok_client(paced(1).with_scope(|url: &trillium_client::Url| {
         // Group by registrable domain (the last two labels).

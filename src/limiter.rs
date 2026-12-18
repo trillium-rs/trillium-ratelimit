@@ -4,6 +4,7 @@ use std::{
     fmt,
     hash::Hash,
     net::{IpAddr, Ipv6Addr},
+    sync::Arc,
     time::Duration,
 };
 use trillium::{Conn, Handler, Status};
@@ -25,8 +26,8 @@ pub enum MissingKey {
     Shared,
 }
 
-type Extractor<K> = Box<dyn Fn(&Conn) -> Option<K> + Send + Sync>;
-type PartitionKeyRenderer<K> = Box<dyn Fn(&K) -> Vec<u8> + Send + Sync>;
+type Extractor<K> = Arc<dyn Fn(&Conn) -> Option<K> + Send + Sync>;
+type PartitionKeyRenderer<K> = Arc<dyn Fn(&K) -> Vec<u8> + Send + Sync>;
 
 /// A token-bucket rate-limiting [`Handler`] that meters requests per partition key against a
 /// [`Quota`].
@@ -52,7 +53,38 @@ type PartitionKeyRenderer<K> = Box<dyn Fn(&K) -> Vec<u8> + Send + Sync>;
 ///     conn.state::<UserId>().cloned()
 /// });
 /// ```
+///
+/// # Cloning
+///
+/// A clone shares its buckets with the limiter it was cloned from, so one quota can guard several
+/// mount points, such as an endpoint served at two router paths. A request admitted through any
+/// of them counts against all of them.
+///
+/// ```
+/// use trillium_ratelimit::{Quota, RateLimiter};
+///
+/// let limiter = RateLimiter::by_network(Quota::per_minute(60));
+/// // Mounted on separate routes, these two draw on the same 60 requests per minute.
+/// let primary = (limiter.clone(), "primary");
+/// let alias = (limiter, "alias");
+/// ```
+///
+/// Only the buckets are shared. The rest of the configuration is copied when the clone is made, so
+/// configure a limiter first and clone it afterwards: a `with_*` method called on one copy changes
+/// that copy and never reaches the others. Clones that share buckets enforce a single policy, so
+/// leave them with the same [policy name](RateLimiter::with_policy_name).
+///
+/// One of those methods also ends the sharing. [`with_capacity`](RateLimiter::with_capacity)
+/// replaces the bucket store, so the copy it is called on starts over with buckets of its own.
+///
+/// A request should pass through a limiter and its clones only once. Each clone on a request's
+/// path takes a token from the same bucket and appends its own item to the response headers, so
+/// the request is charged once per clone. To enforce overlapping scopes, stack limiters that were
+/// built separately.
+#[derive(Clone)]
 pub struct RateLimiter<K> {
+    // Clones share `store`. Neither `quota` nor `extractor` has a setter, so every limiter sharing
+    // a store agrees with it on the quota its buckets are computed against and on the key space.
     store: Store<Option<K>>,
     extractor: Extractor<K>,
     quota: Quota,
@@ -75,7 +107,7 @@ where
     ) -> Self {
         Self {
             store: Store::new(quota, DEFAULT_MAX_PARTITIONS),
-            extractor: Box::new(extractor),
+            extractor: Arc::new(extractor),
             quota,
             policy_name: DEFAULT_POLICY_NAME.to_string(),
             missing_key: MissingKey::Skip,
@@ -104,6 +136,7 @@ where
 
     /// Sets the policy name reported in the `RateLimit` / `RateLimit-Policy` headers. Give stacked
     /// limiters distinct names so their policies are individually identifiable.
+    /// [Clones](RateLimiter#cloning) that share buckets enforce one policy and should keep one name.
     pub fn with_policy_name(mut self, policy_name: impl Into<String>) -> Self {
         self.policy_name = policy_name.into();
         self
@@ -126,6 +159,10 @@ where
     /// This is the memory backstop against a high-cardinality flood: once the cap is reached,
     /// least-valuable buckets are evicted (an evicted key simply reconstructs as full on its next
     /// request). Raise it for many concurrent legitimate partitions; lower it under tight memory.
+    ///
+    /// This replaces the bucket store, so call it before the limiter is
+    /// [cloned](RateLimiter#cloning). Called afterwards, it gives this limiter empty buckets of its
+    /// own, and it stops sharing buckets with its clones.
     pub fn with_capacity(mut self, max_partitions: u64) -> Self {
         self.store = Store::new(self.quota, max_partitions);
         self
@@ -153,7 +190,7 @@ where
         mut self,
         render: impl Fn(&K) -> Vec<u8> + Send + Sync + 'static,
     ) -> Self {
-        self.partition_key = Some(Box::new(render));
+        self.partition_key = Some(Arc::new(render));
         self
     }
 
@@ -507,6 +544,53 @@ mod tests {
         assert_eq!(limit[0].partition_key(), Some(expected.as_str()));
         let policy = RateLimitPolicy::from_headers(conn.response_headers()).unwrap();
         assert_eq!(policy[0].partition_key(), Some(expected.as_str()));
+    }
+
+    #[test(harness)]
+    async fn clones_share_buckets() {
+        let limiter = RateLimiter::new(Quota::per_minute(2), keyed());
+        let first = TestServer::new((limiter.clone(), "ok")).await;
+        let second = TestServer::new((limiter, "ok")).await;
+
+        // Two mount points, one bucket: a request to either counts against both.
+        first.get("/").await.assert_status(Status::Ok);
+        second.get("/").await.assert_status(Status::Ok);
+        first.get("/").await.assert_status(Status::TooManyRequests);
+        second.get("/").await.assert_status(Status::TooManyRequests);
+    }
+
+    #[test(harness)]
+    async fn configuring_a_clone_leaves_the_original_unchanged() {
+        let limiter = RateLimiter::new(Quota::per_minute(1), keyed());
+        let reconfigured = TestServer::new((
+            limiter.clone().with_status(Status::ServiceUnavailable),
+            "ok",
+        ))
+        .await;
+        let original = TestServer::new((limiter, "ok")).await;
+
+        reconfigured.get("/").await.assert_status(Status::Ok);
+
+        // Still one bucket, now empty, but each copy rejects with its own status.
+        original
+            .get("/")
+            .await
+            .assert_status(Status::TooManyRequests);
+        reconfigured
+            .get("/")
+            .await
+            .assert_status(Status::ServiceUnavailable);
+    }
+
+    #[test(harness)]
+    async fn with_capacity_gives_a_clone_its_own_buckets() {
+        let limiter = RateLimiter::new(Quota::per_minute(1), keyed());
+        let detached = TestServer::new((limiter.clone().with_capacity(10), "ok")).await;
+        let original = TestServer::new((limiter, "ok")).await;
+
+        // With a quota of one, both passing means they no longer share a bucket.
+        detached.get("/").await.assert_status(Status::Ok);
+        original.get("/").await.assert_status(Status::Ok);
     }
 
     #[test(harness)]

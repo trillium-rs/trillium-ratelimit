@@ -43,6 +43,10 @@ response headers. Key on a value an upstream handler placed in state (an authent
 API-key id) by passing a closure to `RateLimiter::new`, or use `RateLimiter::from_state` when
 the state value is itself the key.
 
+A clone of a `RateLimiter` shares its buckets with the original, so cloning one limiter onto
+several routes puts them all under a single quota. Stack limiters that were built separately: two
+clones on the same request's path charge it twice.
+
 ## Client-side throttling
 
 The `client` feature adds `client::Throttle`, the polite-guest dual: a

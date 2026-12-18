@@ -18,6 +18,9 @@ const MAX_IDLE_EXPIRY: Duration = Duration::from_secs(1_000 * 365 * 24 * 60 * 60
 
 /// A concurrent map of partition key to token [`Bucket`], with size-bounded TinyLFU eviction and
 /// idle expiry tuned to the quota's refill time.
+///
+/// Cloning yields another handle onto the same buckets, not a copy of them.
+#[derive(Clone)]
 pub(crate) struct Store<K> {
     cache: Cache<K, Bucket>,
     quota: Quota,
@@ -97,13 +100,14 @@ mod tests {
     #[test]
     fn concurrent_consume_admits_exactly_burst() {
         // A long window makes refill negligible over the test's runtime, so the admitted count is
-        // exactly the initial burst (100) regardless of scheduling.
-        let store = Arc::new(Store::new(Quota::per_hour(100), 1000));
+        // exactly the initial burst (100) regardless of scheduling. Each thread consumes through
+        // its own clone of the store, so this also covers clones contending for one bucket.
+        let store = Store::new(Quota::per_hour(100), 1000);
         let admitted = Arc::new(AtomicU64::new(0));
 
         let threads: Vec<_> = (0..16)
             .map(|_| {
-                let store = Arc::clone(&store);
+                let store = store.clone();
                 let admitted = Arc::clone(&admitted);
                 thread::spawn(move || {
                     for _ in 0..50 {
