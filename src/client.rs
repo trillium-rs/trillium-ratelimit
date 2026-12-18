@@ -54,6 +54,16 @@ type Scope = Arc<dyn Fn(&Url) -> String + Send + Sync>;
 /// Disable with [`without_server_signals`](Throttle::without_server_signals).
 ///
 /// This never retries or times out — layer a retry or timeout handler on top if you want those.
+///
+/// # Cloning
+///
+/// A clone shares its pacing state with the throttle it was cloned from, so several clients can
+/// draw on one budget. Only that state is shared. The rest of the configuration is copied when the
+/// clone is made, so configure a throttle first and clone it afterwards:
+/// [`with_scope`](Throttle::with_scope) and
+/// [`without_server_signals`](Throttle::without_server_signals) change the copy they are called on
+/// and never reach the others. Budgets are matched by scope key, so clones with different scope
+/// functions pace each other only where those functions return the same key.
 #[derive(Clone)]
 pub struct Throttle {
     quota: Quota,
